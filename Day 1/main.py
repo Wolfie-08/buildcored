@@ -114,18 +114,6 @@ def parse_args() -> argparse.Namespace:
         help="Absolute yaw delta in degrees considered LOOK AT SCREEN and pause.",
     )
     parser.add_argument(
-        "--score-play-delta-threshold",
-        type=float,
-        default=0.08,
-        help="Eye-score delta from neutral required with pitch-down to trigger PLAY in pose mode.",
-    )
-    parser.add_argument(
-        "--score-pause-delta-threshold",
-        type=float,
-        default=-0.05,
-        help="Eye-score delta from neutral that triggers PAUSE in pose mode.",
-    )
-    parser.add_argument(
         "--decision-frames",
         type=int,
         default=4,
@@ -478,10 +466,6 @@ def main() -> int:
         print("--yaw-center-threshold must be lower than --yaw-play-threshold.", file=sys.stderr)
         capture.release()
         return 1
-    if args.score_pause_delta_threshold >= args.score_play_delta_threshold:
-        print("--score-pause-delta-threshold must be lower than --score-play-delta-threshold.", file=sys.stderr)
-        capture.release()
-        return 1
     if args.decision_frames <= 0:
         print("--decision-frames must be greater than 0.", file=sys.stderr)
         capture.release()
@@ -505,8 +489,6 @@ def main() -> int:
     print(f"Pitch UP threshold (delta): {args.pitch_pause_threshold:.1f} deg")
     print(f"Yaw PLAY threshold (|delta|): {args.yaw_play_threshold:.1f} deg")
     print(f"Yaw SCREEN threshold (|delta|): {args.yaw_center_threshold:.1f} deg")
-    print(f"Score PLAY threshold (delta): {args.score_play_delta_threshold:.3f}")
-    print(f"Score PAUSE threshold (delta): {args.score_pause_delta_threshold:.3f}")
     print(f"Decision frames: {args.decision_frames}")
     print(f"Pitch calibration frames: {args.pitch_calibration_frames}")
     if detector_note:
@@ -516,7 +498,6 @@ def main() -> int:
     smoothed_score: float | None = None
     smoothed_pitch: float | None = None
     smoothed_yaw: float | None = None
-    neutral_score: float | None = None
     neutral_pitch: float | None = None
     neutral_yaw: float | None = None
     calibration_count = 0
@@ -562,7 +543,6 @@ def main() -> int:
 
             pitch_delta = None
             yaw_delta = None
-            score_delta = None
             is_calibrated = calibration_count >= args.pitch_calibration_frames
             if (
                 pitch is not None
@@ -578,34 +558,19 @@ def main() -> int:
                     neutral_yaw = yaw
                 else:
                     neutral_yaw = (neutral_yaw * 0.9) + (yaw * 0.1)
-                if neutral_score is None:
-                    neutral_score = live_score
-                else:
-                    neutral_score = (neutral_score * 0.9) + (live_score * 0.1)
                 calibration_count += 1
                 is_calibrated = calibration_count >= args.pitch_calibration_frames
 
             if smoothed_pitch is not None and neutral_pitch is not None and is_calibrated:
-                pitch_delta = smoothed_pitch - neutral_pitch
+                pitch_delta = neutral_pitch - smoothed_pitch
             if smoothed_yaw is not None and neutral_yaw is not None and is_calibrated:
                 yaw_delta = smoothed_yaw - neutral_yaw
-            if smoothed_score is not None and neutral_score is not None and is_calibrated:
-                score_delta = smoothed_score - neutral_score
 
-            control_mode = "score"
             gesture = "NO_TRACK"
             desired_state: bool | None = None
             if pitch_delta is not None and yaw_delta is not None:
-                control_mode = "pose_delta"
-                down_candidate = (
-                    pitch_delta >= args.pitch_play_threshold
-                    and score_delta is not None
-                    and score_delta >= args.score_play_delta_threshold
-                )
-                up_candidate = (
-                    pitch_delta <= args.pitch_pause_threshold
-                    or (score_delta is not None and score_delta <= args.score_pause_delta_threshold)
-                )
+                down_candidate = pitch_delta >= args.pitch_play_threshold
+                up_candidate = pitch_delta <= args.pitch_pause_threshold
                 side_candidate = abs(yaw_delta) >= args.yaw_play_threshold
                 screen_candidate = abs(yaw_delta) <= args.yaw_center_threshold
 
@@ -624,7 +589,6 @@ def main() -> int:
                 else:
                     gesture = "TRANSITION"
             elif smoothed_score is not None:
-                control_mode = "score"
                 if smoothed_score >= down_threshold:
                     gesture = "LOOK_DOWN"
                     desired_state = True
@@ -660,37 +624,16 @@ def main() -> int:
 
             status_color = GOOD_COLOR if is_playing else WARN_COLOR
             face_color = GOOD_COLOR if face_detected else BAD_COLOR
-            score_text = "n/a" if smoothed_score is None else f"{smoothed_score:.3f}"
-            delta_text = "n/a" if pitch_delta is None else f"{pitch_delta:+.1f} deg"
-            yaw_delta_text = "n/a" if yaw_delta is None else f"{yaw_delta:+.1f} deg"
-            score_delta_text = "n/a" if score_delta is None else f"{score_delta:+.3f}"
             calibration_text = (
                 "calibrated"
                 if calibration_count >= args.pitch_calibration_frames
                 else f"calibrating {calibration_count}/{args.pitch_calibration_frames}"
             )
-            debounce_text = (
-                "idle"
-                if pending_state is None
-                else f"{pending_frames}/{args.decision_frames}"
-            )
 
             draw_text(frame, "Gesture: DOWN/LEFT-RIGHT=PLAY | UP/SCREEN=PAUSE", 30, TEXT_COLOR)
             draw_text(frame, f"Face tracking: {'ON' if face_detected else 'OFF'} | {calibration_text}", 58, face_color)
             draw_text(frame, f"Gesture: {gesture} | Music: {'PLAYING' if is_playing else 'PAUSED'}", 86, status_color)
-            draw_text(
-                frame,
-                f"Pitch delta: {delta_text} | Yaw delta: {yaw_delta_text} | Score delta: {score_delta_text}",
-                114,
-                TEXT_COLOR,
-            )
-            draw_text(
-                frame,
-                f"Mode: {control_mode.upper()} | Debounce: {debounce_text} | Score: {score_text}",
-                142,
-                TEXT_COLOR,
-            )
-            draw_text(frame, "Press q to quit", 170, TEXT_COLOR)
+            draw_text(frame, "Press q to quit", 114, TEXT_COLOR)
 
             cv2.imshow("RockLook - BUILDCORED ORCAS Day 1", frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):
