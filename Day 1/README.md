@@ -2,7 +2,10 @@
 
 ## What it does
 
-RockLook watches your face through the webcam, estimates whether your eyes are drifting downward, and starts looping a rock track when the score crosses a threshold. Looking back up pauses the music.
+👇 Look DOWN → Play music  
+👆 Look UP → Pause music  
+🎥 Real-time face tracking using webcam  
+⚡ Fast and lightweight system
 
 ## Hardware concept
 
