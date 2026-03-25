@@ -85,14 +85,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pitch-play-threshold",
         type=float,
-        default=30.0,
-        help="Head-pitch threshold in degrees required to start playback when MediaPipe pitch is available.",
+        default=8.0,
+        help="Pitch delta in degrees (relative to calibrated neutral) to classify LOOK DOWN and play.",
     )
     parser.add_argument(
         "--pitch-pause-threshold",
         type=float,
-        default=18.0,
-        help="Head-pitch threshold in degrees required to pause playback when MediaPipe pitch is available.",
+        default=-4.0,
+        help="Pitch delta in degrees (relative to calibrated neutral) to classify LOOK UP and pause.",
+    )
+    parser.add_argument(
+        "--pitch-calibration-frames",
+        type=int,
+        default=30,
+        help="Number of initial face-tracked frames used to estimate neutral head pitch.",
     )
     return parser.parse_args()
 
@@ -429,6 +435,10 @@ def main() -> int:
         print("--pitch-pause-threshold must be lower than --pitch-play-threshold.", file=sys.stderr)
         capture.release()
         return 1
+    if args.pitch_calibration_frames <= 0:
+        print("--pitch-calibration-frames must be greater than 0.", file=sys.stderr)
+        capture.release()
+        return 1
 
     try:
         pygame.mixer.init()
@@ -444,14 +454,17 @@ def main() -> int:
     print(f"Detector: {detector.name}")
     print(f"OpenCV score play threshold: {down_threshold:.2f}")
     print(f"OpenCV score pause threshold: {up_threshold:.2f}")
-    print(f"Pitch play threshold: {args.pitch_play_threshold:.1f} deg")
-    print(f"Pitch pause threshold: {args.pitch_pause_threshold:.1f} deg")
+    print(f"Pitch DOWN threshold (delta): {args.pitch_play_threshold:.1f} deg")
+    print(f"Pitch UP threshold (delta): {args.pitch_pause_threshold:.1f} deg")
+    print(f"Pitch calibration frames: {args.pitch_calibration_frames}")
     if detector_note:
         print(detector_note)
     print("Press q to quit.")
 
     smoothed_score: float | None = None
     smoothed_pitch: float | None = None
+    neutral_pitch: float | None = None
+    calibration_count = 0
     has_started_music = False
     is_playing = False
     last_face_time = time.monotonic()
@@ -484,13 +497,26 @@ def main() -> int:
                 else:
                     smoothed_pitch = (smoothed_pitch * 0.7) + (pitch * 0.3)
 
+            pitch_delta = None
+            is_calibrated = calibration_count >= args.pitch_calibration_frames
+            if pitch is not None and calibration_count < args.pitch_calibration_frames:
+                if neutral_pitch is None:
+                    neutral_pitch = pitch
+                else:
+                    neutral_pitch = (neutral_pitch * 0.9) + (pitch * 0.1)
+                calibration_count += 1
+                is_calibrated = calibration_count >= args.pitch_calibration_frames
+
+            if smoothed_pitch is not None and neutral_pitch is not None and is_calibrated:
+                pitch_delta = smoothed_pitch - neutral_pitch
+
             control_mode = "score"
-            if smoothed_pitch is not None:
-                control_mode = "pitch"
+            if pitch_delta is not None:
+                control_mode = "pitch_delta"
                 should_play = is_playing
-                if smoothed_pitch >= args.pitch_play_threshold:
+                if pitch_delta >= args.pitch_play_threshold:
                     should_play = True
-                elif smoothed_pitch <= args.pitch_pause_threshold:
+                elif pitch_delta <= args.pitch_pause_threshold:
                     should_play = False
             elif smoothed_score is not None:
                 should_play = is_playing
@@ -501,7 +527,7 @@ def main() -> int:
             else:
                 should_play = is_playing
 
-            if smoothed_pitch is not None or smoothed_score is not None:
+            if pitch_delta is not None or smoothed_score is not None:
                 has_started_music, is_playing = set_music_state(
                     should_play,
                     has_started_music,
@@ -517,32 +543,41 @@ def main() -> int:
             live_text = "n/a" if live_score is None else f"{live_score:.3f}"
             pitch_text = "n/a" if pitch is None else f"{pitch:+.1f} deg"
             smoothed_pitch_text = "n/a" if smoothed_pitch is None else f"{smoothed_pitch:+.1f} deg"
-            control_mode = "pitch" if smoothed_pitch is not None else "score"
+            neutral_text = "n/a" if neutral_pitch is None else f"{neutral_pitch:+.1f} deg"
+            delta_text = "n/a" if pitch_delta is None else f"{pitch_delta:+.1f} deg"
+            gesture = "LOOK DOWN" if pitch_delta is not None and pitch_delta >= args.pitch_play_threshold else (
+                "LOOK UP" if pitch_delta is not None and pitch_delta <= args.pitch_pause_threshold else "NEUTRAL"
+            )
+            calibration_text = (
+                "calibrated"
+                if calibration_count >= args.pitch_calibration_frames
+                else f"calibrating {calibration_count}/{args.pitch_calibration_frames}"
+            )
 
-            draw_text(frame, f"RockLook | camera={camera_index}", 30, TEXT_COLOR)
-            draw_text(frame, f"Detector: {detector.name}", 58, TEXT_COLOR)
-            draw_text(frame, f"Live score: {live_text}", 86, TEXT_COLOR)
-            draw_text(frame, f"Smoothed score: {score_text}", 114, TEXT_COLOR)
+            draw_text(frame, "LOOK DOWN -> PLAY | LOOK UP -> PAUSE", 30, TEXT_COLOR)
+            draw_text(frame, f"RockLook | camera={camera_index} | {detector.name}", 58, TEXT_COLOR)
+            draw_text(frame, f"Face tracking: {'ON' if face_detected else 'OFF'} | {calibration_text}", 86, face_color)
+            draw_text(frame, f"Raw pitch: {pitch_text} | Smoothed: {smoothed_pitch_text}", 114, TEXT_COLOR)
             draw_text(
                 frame,
-                f"Head pitch: {pitch_text} | Smoothed: {smoothed_pitch_text}",
+                f"Neutral pitch: {neutral_text} | Pitch delta: {delta_text}",
                 142,
                 TEXT_COLOR,
             )
             draw_text(
                 frame,
-                f"Pitch play >= {args.pitch_play_threshold:.1f} | pause <= {args.pitch_pause_threshold:.1f}",
+                f"DOWN >= {args.pitch_play_threshold:.1f}deg | UP <= {args.pitch_pause_threshold:.1f}deg",
                 170,
                 TEXT_COLOR,
             )
             draw_text(
                 frame,
-                f"Score play >= {down_threshold:.2f} | pause <= {up_threshold:.2f}",
+                f"Fallback score play >= {down_threshold:.2f} | up <= {up_threshold:.2f}",
                 198,
                 TEXT_COLOR,
             )
-            draw_text(frame, f"Control mode: {control_mode.upper()}", 226, TEXT_COLOR)
-            draw_text(frame, f"Face detected: {'yes' if face_detected else 'no'}", 254, face_color)
+            draw_text(frame, f"Gesture: {gesture} | Control mode: {control_mode.upper()}", 226, TEXT_COLOR)
+            draw_text(frame, f"Live score: {live_text} | Smoothed: {score_text}", 254, TEXT_COLOR)
             draw_text(frame, f"Music: {'PLAYING' if is_playing else 'PAUSED'}", 282, status_color)
             draw_text(frame, "Press q to quit", 310, TEXT_COLOR)
 
