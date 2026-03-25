@@ -4,6 +4,8 @@
 
 👇 Look DOWN → Play music  
 👆 Look UP → Pause music  
+🖥️ Look at screen → Pause music  
+↔️ Look left or right → Play music  
 🎥 Real-time face tracking using webcam  
 ⚡ Fast and lightweight system
 
@@ -63,8 +65,13 @@ python3.13 main.py --detector mediapipe
 - Thresholds are shown directly on the video feed.
 - Default thresholds depend on the detector backend.
 - The preferred backend is now the local MediaPipe task model file `face_landmarker_v2_with_blendshapes.task`.
-- MediaPipe mode now uses head pitch by default: play at `>= 30°`, pause at `<= 18°`.
-- You can tune sensitivity with `--pitch-play-threshold`, `--pitch-pause-threshold`, `--down-threshold`, and `--up-threshold`.
+- MediaPipe mode uses calibrated head pose deltas (pitch + yaw) for gesture state detection.
+- Default gesture thresholds:
+- `LOOK DOWN` (play): `pitch_delta >= 8°`
+- `LOOK UP` (pause): `pitch_delta <= -4°`
+- `LOOK LEFT/RIGHT` (play): `|yaw_delta| >= 10°`
+- `LOOK AT SCREEN` (pause): `|yaw_delta| <= 5°`
+- You can tune sensitivity with `--pitch-play-threshold`, `--pitch-pause-threshold`, `--yaw-play-threshold`, `--yaw-center-threshold`, `--pitch-calibration-frames`, `--down-threshold`, and `--up-threshold`.
 - On this machine, packages are currently installed under `python3.13`, while `python3` points to Python `3.14`.
 - `main.py` uses the MediaPipe Tasks API on Python `3.13`, so it does not rely on the missing `mp.solutions.FaceMesh` API.
 - Press `q` to quit.
@@ -73,4 +80,5 @@ python3.13 main.py --detector mediapipe
 
 - Webcam not found: try `python3.13 main.py --camera 1`.
 - MediaPipe backend errors: make sure `face_landmarker_v2_with_blendshapes.task` is present in `Day 1/`, or use `python3.13 main.py --detector opencv`.
+- During startup calibration, keep your head in a neutral straight-ahead position for about `30` tracked frames.
 - No audio: put any `.mp3`, `.wav`, or `.ogg` file in `Day 1/` or pass `--music /path/to/song.mp3`.

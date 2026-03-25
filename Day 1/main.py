@@ -46,6 +46,7 @@ class DetectionResult:
     live_score: float | None
     face_detected: bool
     pitch: float | None = None
+    yaw: float | None = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -85,13 +86,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pitch-play-threshold",
         type=float,
-        default=8.0,
+        default=12.0,
         help="Pitch delta in degrees (relative to calibrated neutral) to classify LOOK DOWN and play.",
     )
     parser.add_argument(
         "--pitch-pause-threshold",
         type=float,
-        default=-4.0,
+        default=-8.0,
         help="Pitch delta in degrees (relative to calibrated neutral) to classify LOOK UP and pause.",
     )
     parser.add_argument(
@@ -99,6 +100,36 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=30,
         help="Number of initial face-tracked frames used to estimate neutral head pitch.",
+    )
+    parser.add_argument(
+        "--yaw-play-threshold",
+        type=float,
+        default=18.0,
+        help="Absolute yaw delta in degrees required to classify LOOK LEFT/RIGHT and play.",
+    )
+    parser.add_argument(
+        "--yaw-center-threshold",
+        type=float,
+        default=8.0,
+        help="Absolute yaw delta in degrees considered LOOK AT SCREEN and pause.",
+    )
+    parser.add_argument(
+        "--score-play-delta-threshold",
+        type=float,
+        default=0.08,
+        help="Eye-score delta from neutral required with pitch-down to trigger PLAY in pose mode.",
+    )
+    parser.add_argument(
+        "--score-pause-delta-threshold",
+        type=float,
+        default=-0.05,
+        help="Eye-score delta from neutral that triggers PAUSE in pose mode.",
+    )
+    parser.add_argument(
+        "--decision-frames",
+        type=int,
+        default=4,
+        help="Number of consecutive frames required before switching PLAY/PAUSE state.",
     )
     return parser.parse_args()
 
@@ -174,7 +205,7 @@ def estimate_vertical_score(landmarks, width: int, height: int) -> float | None:
     return sum(ratios) / len(ratios)
 
 
-def estimate_head_pitch(landmarks, width: int, height: int) -> float | None:
+def estimate_head_pose(landmarks, width: int, height: int) -> tuple[float | None, float | None]:
     image_points = []
     for landmark_index in PITCH_LANDMARKS:
         landmark = landmarks[landmark_index]
@@ -201,11 +232,11 @@ def estimate_head_pitch(landmarks, width: int, height: int) -> float | None:
         flags=cv2.SOLVEPNP_ITERATIVE,
     )
     if not success:
-        return None
+        return None, None
 
     rotation_matrix, _ = cv2.Rodrigues(rotation_vector)
     angles, _, _, _, _, _ = cv2.RQDecomp3x3(rotation_matrix)
-    return float(angles[0])
+    return float(angles[0]), float(angles[1])
 
 
 class MediaPipeTaskFaceLandmarker:
@@ -255,12 +286,12 @@ class MediaPipeTaskFaceLandmarker:
         frame_height, frame_width = frame.shape[:2]
 
         if not results.face_landmarks:
-            return DetectionResult(live_score=None, face_detected=False, pitch=None)
+            return DetectionResult(live_score=None, face_detected=False, pitch=None, yaw=None)
 
         face_landmarks = results.face_landmarks[0]
         live_score = estimate_vertical_score(face_landmarks, frame_width, frame_height)
-        pitch = estimate_head_pitch(face_landmarks, frame_width, frame_height)
-        return DetectionResult(live_score=live_score, face_detected=True, pitch=pitch)
+        pitch, yaw = estimate_head_pose(face_landmarks, frame_width, frame_height)
+        return DetectionResult(live_score=live_score, face_detected=True, pitch=pitch, yaw=yaw)
 
     def close(self) -> None:
         self._landmarker.close()
@@ -295,7 +326,7 @@ class OpenCVEyeGazeDetector:
             minSize=(140, 140),
         )
         if len(faces) == 0:
-            return DetectionResult(live_score=None, face_detected=False, pitch=None)
+            return DetectionResult(live_score=None, face_detected=False, pitch=None, yaw=None)
 
         x, y, w, h = max(faces, key=lambda rect: rect[2] * rect[3])
         face_roi = gray[y : y + h, x : x + w]
@@ -317,7 +348,7 @@ class OpenCVEyeGazeDetector:
 
         chosen_eyes = self._select_eyes(eyes)
         if not chosen_eyes:
-            return DetectionResult(live_score=None, face_detected=True, pitch=None)
+            return DetectionResult(live_score=None, face_detected=True, pitch=None, yaw=None)
 
         scores = []
         for ex, ey, ew, eh in chosen_eyes:
@@ -327,7 +358,7 @@ class OpenCVEyeGazeDetector:
                 scores.append(score)
 
         live_score = float(sum(scores) / len(scores)) if scores else None
-        return DetectionResult(live_score=live_score, face_detected=True, pitch=None)
+        return DetectionResult(live_score=live_score, face_detected=True, pitch=None, yaw=None)
 
     def close(self) -> None:
         return None
@@ -439,6 +470,22 @@ def main() -> int:
         print("--pitch-calibration-frames must be greater than 0.", file=sys.stderr)
         capture.release()
         return 1
+    if args.yaw_center_threshold < 0 or args.yaw_play_threshold < 0:
+        print("--yaw-center-threshold and --yaw-play-threshold must be non-negative.", file=sys.stderr)
+        capture.release()
+        return 1
+    if args.yaw_center_threshold >= args.yaw_play_threshold:
+        print("--yaw-center-threshold must be lower than --yaw-play-threshold.", file=sys.stderr)
+        capture.release()
+        return 1
+    if args.score_pause_delta_threshold >= args.score_play_delta_threshold:
+        print("--score-pause-delta-threshold must be lower than --score-play-delta-threshold.", file=sys.stderr)
+        capture.release()
+        return 1
+    if args.decision_frames <= 0:
+        print("--decision-frames must be greater than 0.", file=sys.stderr)
+        capture.release()
+        return 1
 
     try:
         pygame.mixer.init()
@@ -456,6 +503,11 @@ def main() -> int:
     print(f"OpenCV score pause threshold: {up_threshold:.2f}")
     print(f"Pitch DOWN threshold (delta): {args.pitch_play_threshold:.1f} deg")
     print(f"Pitch UP threshold (delta): {args.pitch_pause_threshold:.1f} deg")
+    print(f"Yaw PLAY threshold (|delta|): {args.yaw_play_threshold:.1f} deg")
+    print(f"Yaw SCREEN threshold (|delta|): {args.yaw_center_threshold:.1f} deg")
+    print(f"Score PLAY threshold (delta): {args.score_play_delta_threshold:.3f}")
+    print(f"Score PAUSE threshold (delta): {args.score_pause_delta_threshold:.3f}")
+    print(f"Decision frames: {args.decision_frames}")
     print(f"Pitch calibration frames: {args.pitch_calibration_frames}")
     if detector_note:
         print(detector_note)
@@ -463,10 +515,15 @@ def main() -> int:
 
     smoothed_score: float | None = None
     smoothed_pitch: float | None = None
+    smoothed_yaw: float | None = None
+    neutral_score: float | None = None
     neutral_pitch: float | None = None
+    neutral_yaw: float | None = None
     calibration_count = 0
     has_started_music = False
     is_playing = False
+    pending_state: bool | None = None
+    pending_frames = 0
     last_face_time = time.monotonic()
 
     try:
@@ -481,6 +538,7 @@ def main() -> int:
 
             live_score = detection.live_score
             pitch = detection.pitch
+            yaw = detection.yaw
             face_detected = detection.face_detected
 
             if face_detected:
@@ -496,90 +554,143 @@ def main() -> int:
                     smoothed_pitch = pitch
                 else:
                     smoothed_pitch = (smoothed_pitch * 0.7) + (pitch * 0.3)
+            if yaw is not None:
+                if smoothed_yaw is None:
+                    smoothed_yaw = yaw
+                else:
+                    smoothed_yaw = (smoothed_yaw * 0.7) + (yaw * 0.3)
 
             pitch_delta = None
+            yaw_delta = None
+            score_delta = None
             is_calibrated = calibration_count >= args.pitch_calibration_frames
-            if pitch is not None and calibration_count < args.pitch_calibration_frames:
+            if (
+                pitch is not None
+                and yaw is not None
+                and live_score is not None
+                and calibration_count < args.pitch_calibration_frames
+            ):
                 if neutral_pitch is None:
                     neutral_pitch = pitch
                 else:
                     neutral_pitch = (neutral_pitch * 0.9) + (pitch * 0.1)
+                if neutral_yaw is None:
+                    neutral_yaw = yaw
+                else:
+                    neutral_yaw = (neutral_yaw * 0.9) + (yaw * 0.1)
+                if neutral_score is None:
+                    neutral_score = live_score
+                else:
+                    neutral_score = (neutral_score * 0.9) + (live_score * 0.1)
                 calibration_count += 1
                 is_calibrated = calibration_count >= args.pitch_calibration_frames
 
             if smoothed_pitch is not None and neutral_pitch is not None and is_calibrated:
                 pitch_delta = smoothed_pitch - neutral_pitch
+            if smoothed_yaw is not None and neutral_yaw is not None and is_calibrated:
+                yaw_delta = smoothed_yaw - neutral_yaw
+            if smoothed_score is not None and neutral_score is not None and is_calibrated:
+                score_delta = smoothed_score - neutral_score
 
             control_mode = "score"
-            if pitch_delta is not None:
-                control_mode = "pitch_delta"
-                should_play = is_playing
-                if pitch_delta >= args.pitch_play_threshold:
-                    should_play = True
-                elif pitch_delta <= args.pitch_pause_threshold:
-                    should_play = False
-            elif smoothed_score is not None:
-                should_play = is_playing
-                if smoothed_score >= down_threshold:
-                    should_play = True
-                elif smoothed_score <= up_threshold:
-                    should_play = False
-            else:
-                should_play = is_playing
-
-            if pitch_delta is not None or smoothed_score is not None:
-                has_started_music, is_playing = set_music_state(
-                    should_play,
-                    has_started_music,
-                    is_playing,
+            gesture = "NO_TRACK"
+            desired_state: bool | None = None
+            if pitch_delta is not None and yaw_delta is not None:
+                control_mode = "pose_delta"
+                down_candidate = (
+                    pitch_delta >= args.pitch_play_threshold
+                    and score_delta is not None
+                    and score_delta >= args.score_play_delta_threshold
                 )
+                up_candidate = (
+                    pitch_delta <= args.pitch_pause_threshold
+                    or (score_delta is not None and score_delta <= args.score_pause_delta_threshold)
+                )
+                side_candidate = abs(yaw_delta) >= args.yaw_play_threshold
+                screen_candidate = abs(yaw_delta) <= args.yaw_center_threshold
+
+                if up_candidate:
+                    gesture = "LOOK_UP"
+                    desired_state = False
+                elif screen_candidate:
+                    gesture = "LOOK_SCREEN"
+                    desired_state = False
+                elif down_candidate:
+                    gesture = "LOOK_DOWN"
+                    desired_state = True
+                elif side_candidate:
+                    gesture = "LOOK_LEFT_RIGHT"
+                    desired_state = True
+                else:
+                    gesture = "TRANSITION"
+            elif smoothed_score is not None:
+                control_mode = "score"
+                if smoothed_score >= down_threshold:
+                    gesture = "LOOK_DOWN"
+                    desired_state = True
+                elif smoothed_score <= up_threshold:
+                    gesture = "LOOK_UP_SCREEN"
+                    desired_state = False
+                else:
+                    gesture = "TRANSITION"
+
+            if desired_state is None:
+                pending_state = None
+                pending_frames = 0
+            else:
+                if pending_state == desired_state:
+                    pending_frames += 1
+                else:
+                    pending_state = desired_state
+                    pending_frames = 1
+
+                if pending_frames >= args.decision_frames and desired_state != is_playing:
+                    has_started_music, is_playing = set_music_state(
+                        desired_state,
+                        has_started_music,
+                        is_playing,
+                    )
+                    pending_state = None
+                    pending_frames = 0
 
             if time.monotonic() - last_face_time > 1.0:
                 has_started_music, is_playing = set_music_state(False, has_started_music, is_playing)
+                pending_state = None
+                pending_frames = 0
 
             status_color = GOOD_COLOR if is_playing else WARN_COLOR
             face_color = GOOD_COLOR if face_detected else BAD_COLOR
             score_text = "n/a" if smoothed_score is None else f"{smoothed_score:.3f}"
-            live_text = "n/a" if live_score is None else f"{live_score:.3f}"
-            pitch_text = "n/a" if pitch is None else f"{pitch:+.1f} deg"
-            smoothed_pitch_text = "n/a" if smoothed_pitch is None else f"{smoothed_pitch:+.1f} deg"
-            neutral_text = "n/a" if neutral_pitch is None else f"{neutral_pitch:+.1f} deg"
             delta_text = "n/a" if pitch_delta is None else f"{pitch_delta:+.1f} deg"
-            gesture = "LOOK DOWN" if pitch_delta is not None and pitch_delta >= args.pitch_play_threshold else (
-                "LOOK UP" if pitch_delta is not None and pitch_delta <= args.pitch_pause_threshold else "NEUTRAL"
-            )
+            yaw_delta_text = "n/a" if yaw_delta is None else f"{yaw_delta:+.1f} deg"
+            score_delta_text = "n/a" if score_delta is None else f"{score_delta:+.3f}"
             calibration_text = (
                 "calibrated"
                 if calibration_count >= args.pitch_calibration_frames
                 else f"calibrating {calibration_count}/{args.pitch_calibration_frames}"
             )
+            debounce_text = (
+                "idle"
+                if pending_state is None
+                else f"{pending_frames}/{args.decision_frames}"
+            )
 
-            draw_text(frame, "LOOK DOWN -> PLAY | LOOK UP -> PAUSE", 30, TEXT_COLOR)
-            draw_text(frame, f"RockLook | camera={camera_index} | {detector.name}", 58, TEXT_COLOR)
-            draw_text(frame, f"Face tracking: {'ON' if face_detected else 'OFF'} | {calibration_text}", 86, face_color)
-            draw_text(frame, f"Raw pitch: {pitch_text} | Smoothed: {smoothed_pitch_text}", 114, TEXT_COLOR)
+            draw_text(frame, "Gesture: DOWN/LEFT-RIGHT=PLAY | UP/SCREEN=PAUSE", 30, TEXT_COLOR)
+            draw_text(frame, f"Face tracking: {'ON' if face_detected else 'OFF'} | {calibration_text}", 58, face_color)
+            draw_text(frame, f"Gesture: {gesture} | Music: {'PLAYING' if is_playing else 'PAUSED'}", 86, status_color)
             draw_text(
                 frame,
-                f"Neutral pitch: {neutral_text} | Pitch delta: {delta_text}",
+                f"Pitch delta: {delta_text} | Yaw delta: {yaw_delta_text} | Score delta: {score_delta_text}",
+                114,
+                TEXT_COLOR,
+            )
+            draw_text(
+                frame,
+                f"Mode: {control_mode.upper()} | Debounce: {debounce_text} | Score: {score_text}",
                 142,
                 TEXT_COLOR,
             )
-            draw_text(
-                frame,
-                f"DOWN >= {args.pitch_play_threshold:.1f}deg | UP <= {args.pitch_pause_threshold:.1f}deg",
-                170,
-                TEXT_COLOR,
-            )
-            draw_text(
-                frame,
-                f"Fallback score play >= {down_threshold:.2f} | up <= {up_threshold:.2f}",
-                198,
-                TEXT_COLOR,
-            )
-            draw_text(frame, f"Gesture: {gesture} | Control mode: {control_mode.upper()}", 226, TEXT_COLOR)
-            draw_text(frame, f"Live score: {live_text} | Smoothed: {score_text}", 254, TEXT_COLOR)
-            draw_text(frame, f"Music: {'PLAYING' if is_playing else 'PAUSED'}", 282, status_color)
-            draw_text(frame, "Press q to quit", 310, TEXT_COLOR)
+            draw_text(frame, "Press q to quit", 170, TEXT_COLOR)
 
             cv2.imshow("RockLook - BUILDCORED ORCAS Day 1", frame)
             if cv2.waitKey(1) & 0xFF == ord("q"):
